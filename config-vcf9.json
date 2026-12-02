@@ -1,0 +1,88 @@
+{
+  "_comment_top": "Example retention config for VCF 9.x based on the real /home/backup/nc-sddc/ layout observed on production servers. In VCF 9 the backup configuration is split between 'Operations -> Administration -> SDDC Manager -> Backups' and 'Fleet Management -> Lifecycle -> Settings -> SFTP/Backup'. Adjust paths to match your SFTP directories.",
+  "log": {
+    "file": "/var/log/vcf-backup-retention.log",
+    "level": "INFO",
+    "max_size_mb": 10,
+    "backup_count": 5
+  },
+  "watch_roots": [
+    "/home/backup"
+  ],
+  "stale_warn_days": 3,
+  "disk_warn_percent": 85,
+  "backup_targets": [
+    {
+      "_comment": "SDDC Manager backup: vcf-backup-<host>-<domain>-<timestamp>.tar.gz plus .sha256 sidecar.",
+      "name": "VCF 9 - SDDC Manager",
+      "enabled": true,
+      "path": "/home/backup/nc-sddc/sddc-manager-backup",
+      "preset": "sddc_manager",
+      "min_age_minutes": 60,
+      "retention": {
+        "keep_days": 30,
+        "keep_minimum": 7
+      }
+    },
+    {
+      "_comment": "NSX backup: nsx-bkp/<node-uuid>/backup-<YYYY-MM-DDTHH_MM_SS>UTC/. Per-node retention automatic.",
+      "name": "VCF 9 - NSX backups",
+      "enabled": true,
+      "path": "/home/backup/nc-sddc/nsx-bkp",
+      "preset": "nsx",
+      "min_age_minutes": 60,
+      "retention": {
+        "keep_days": 14,
+        "keep_minimum": 24
+      }
+    },
+    {
+      "_comment": "NSX inventory: nsx-inv/<node-uuid>/inv-<YYYY-MM-DDTHH_MM_SS>UTC.json files.",
+      "name": "VCF 9 - NSX inventory",
+      "enabled": true,
+      "path": "/home/backup/nc-sddc/nsx-inv",
+      "preset": "nsx_inventory",
+      "min_age_minutes": 60,
+      "retention": {
+        "keep_days": 14,
+        "keep_minimum": 24
+      }
+    },
+    {
+      "_comment": "vCenter Server (VAMI): vCenter/sn_<fqdn>/{M,S}_<version>_<YYYYMMDD>-<HHMMSS>_[<suffix>]/. VCF 9 files inside are .enc encrypted.",
+      "name": "VCF 9 - vCenter Server (VAMI)",
+      "enabled": true,
+      "path": "/home/backup/nc-sddc/vCenter",
+      "preset": "vcenter",
+      "min_age_minutes": 60,
+      "retention": {
+        "keep_days": 30,
+        "keep_minimum": 7
+      }
+    },
+    {
+      "_comment": "AVI Load Balancer: avi_backup/<host>-<uuid>/backup_<scheduler>_<YYYYMMDD>_<HHMMSS>.json individual JSON exports.",
+      "name": "VCF 9 - AVI Load Balancer",
+      "enabled": true,
+      "path": "/home/backup/nc-sddc/avi_backup",
+      "preset": "avi_backup",
+      "min_age_minutes": 60,
+      "retention": {
+        "keep_days": 30,
+        "keep_minimum": 10
+      }
+    },
+    {
+      "_comment": "Fleet Management (VCF 9.1): fleet/<host>/vcf/backups/<uuid>/<version>/<component>/<uuid>/<version>/<timestamp>/. Covers 8 components: etcd, ops-logs, salt, salt-raas, vcd-migrator, vcf-sddc-lcm, vcfa, vsp. Per-component retention automatic.",
+      "name": "VCF 9 - Fleet Management (etcd + ops-logs + salt + vcfa + vsp + ...)",
+      "enabled": true,
+      "path": "/home/backup/nc-sddc/fleet",
+      "preset": "vcf9_fleet",
+      "min_age_minutes": 60,
+      "retention": {
+        "keep_days": 14,
+        "keep_minimum": 5
+      }
+    }
+  ]
+}
