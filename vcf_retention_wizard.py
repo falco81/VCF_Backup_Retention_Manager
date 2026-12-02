@@ -69,34 +69,49 @@ IS_WINDOWS = (os.name == "nt")
 COMPONENTS = {
     "vcf52": [
         ("sddc_manager",   "SDDC Manager (.tar.gz files)"),
-        ("nsx",            "NSX-T (timestamped folders)"),
-        ("nsx_inventory",  "NSX inventory summaries (inventory-*.json)"),
+        ("nsx",            "NSX backups (backup-*UTC folders)"),
+        ("nsx_inventory",  "NSX inventory (inventory-*/inv-*.json)"),
         ("vcenter",        "vCenter Server (VAMI)"),
     ],
     "vcf9": [
         ("sddc_manager",   "SDDC Manager (.tar.gz files)"),
-        ("nsx",            "NSX (timestamped folders)"),
-        ("nsx_inventory",  "NSX inventory summaries (inventory-*.json)"),
+        ("nsx",            "NSX backups (backup-*UTC folders)"),
+        ("nsx_inventory",  "NSX inventory (inventory-*/inv-*.json)"),
         ("vcenter",        "vCenter Server (VAMI)"),
-        ("vcf9_fleet",     "Fleet Mgmt (Fleet Manager + Identity Broker + Automation)"),
+        ("avi_backup",     "AVI Load Balancer (backup_*.json)"),
+        ("vcf9_fleet",     "Fleet Mgmt (etcd, ops-logs, salt, vcfa, vsp, ...)"),
     ],
 }
 
-# Default retention values per preset (sensible starting points)
-DEFAULT_RETENTION = {
-    "sddc_manager":  {"keep_days": 30, "keep_minimum": 10},
-    "nsx":           {"keep_days": 14, "keep_minimum": 7},
-    "nsx_inventory": {"keep_days": 14, "keep_minimum": 7},
-    "vcenter":       {"keep_days": 30, "keep_minimum": 7},
-    "vcf9_fleet":    {"keep_days": 14, "keep_minimum": 5},
+# Components found only by autodetection (they live outside the per-instance
+# folders, e.g. /home/backup/licence-hub), so simple mode does not offer them.
+EXTRA_DISPLAY_NAMES = {
+    "nsx_license_hub": "NSX License Hub (SSP licensing)",
 }
 
-# Default folder name suggestions per preset
+# Default retention values per preset (sensible starting points).
+# keep_minimum counts complete BACKUPS (an SDDC .tar.gz + .sha256 pair is one
+# backup). NSX backs up hourly, so 24 = the last day of complete backups.
+DEFAULT_RETENTION = {
+    "sddc_manager":    {"keep_days": 30, "keep_minimum": 7},
+    "nsx":             {"keep_days": 14, "keep_minimum": 24},
+    "nsx_inventory":   {"keep_days": 14, "keep_minimum": 24},
+    "vcenter":         {"keep_days": 30, "keep_minimum": 7},
+    "avi_backup":      {"keep_days": 30, "keep_minimum": 10},
+    "nsx_license_hub": {"keep_days": 60, "keep_minimum": 10},
+    "vcf9_fleet":      {"keep_days": 14, "keep_minimum": 5},
+}
+
+# Default folder name suggestions per preset. Some presets have two hints
+# because the layout name differs between VCF 5.2 and VCF 9. The order
+# matters - the first existing folder wins during autodetection.
 DEFAULT_SUBPATH = {
     "sddc_manager":  "sddc-manager-backup",
-    "nsx":           "cluster-node-backups",
-    "nsx_inventory": "inventory-summary",
+    "nsx":           "nsx-bkp",            # NSX 4.2.4+ / VCF 9 (legacy: cluster-node-backups)
+    "nsx_inventory": "nsx-inv",            # NSX 4.2.4+ / VCF 9 (legacy: inventory-summary)
+    "nsx_license_hub": "",
     "vcenter":       "vCenter",
+    "avi_backup":    "avi_backup",
     "vcf9_fleet":    "fleet",
 }
 
@@ -208,19 +223,51 @@ def section(title: str):
 import re as _re
 
 # Subfolder names commonly used by VCF for each component. The detector
-# checks both these conventional names and falls back to recursive scan.
+# checks these hints first (in order); if a hint matches, that subfolder
+# becomes the component path. Otherwise the whole instance directory is
+# used and the retention script searches recursively.
+#
+# Different VCF versions use different folder names:
+#   VCF 5.2:   cluster-node-backups, inventory-summary
+#   VCF 9.x:   nsx-bkp, nsx-inv, avi_backup, fleet
 COMPONENT_HINTS = {
     "sddc_manager":  ["sddc-manager-backup", "sddc-manager"],
-    "nsx":           ["cluster-node-backups", "nsx", "nsx-t"],
-    "nsx_inventory": ["inventory-summary"],
+    "nsx":           ["nsx-bkp", "cluster-node-backups", "nsx", "nsx-t"],
+    "nsx_inventory": ["nsx-inv", "inventory-summary"],
     "vcenter":       ["vCenter", "vcenter", "vc"],
+    "avi_backup":    ["avi_backup", "avi-backup", "avi"],
     "vcf9_fleet":    ["fleet", "fleet-backups"],
+    "nsx_license_hub": [],   # scanned from the instance folder itself (licence-hub/)
+}
+
+# Folders used before NSX 4.2.4 -> folder used since then.
+LEGACY_FOLDERS = {"cluster-node-backups": "nsx-bkp", "inventory-summary": "nsx-inv"}
+
+# Component order used by detection and in the generated config.
+DETECT_ORDER = ["sddc_manager", "nsx", "nsx_inventory", "vcenter",
+                "avi_backup", "nsx_license_hub", "vcf9_fleet"]
+
+
+# Per-preset max scan depth. Most components sit 1-3 levels below the
+# instance root, but VCF 9 Fleet backups can be up to ~9 levels deep:
+#   fleet/<host>/vcf/backups/<uuid>/<ver>/<component>/<uuid>/<ver>/<ts>/
+MAX_DEPTH_PER_PRESET = {
+    "sddc_manager":  4,
+    "nsx":           4,
+    "nsx_inventory": 4,
+    "vcenter":       4,
+    "avi_backup":    4,
+    "nsx_license_hub": 6,  # licence-hub/ssp/licensing/<host>/<ver>/<date>
+    "vcf9_fleet":    10,  # deep component tree
 }
 
 
-def _scan_for_preset(path: Path, preset_key: str, max_depth: int = 4) -> bool:
-    """Return True if at least one item under `path` matches `preset_key`."""
+def _scan_for_preset(path: Path, preset_key: str, max_depth: int = None) -> bool:
+    """Return True if at least one item under `path` matches `preset_key`.
+    Uses MAX_DEPTH_PER_PRESET for the depth limit unless overridden."""
     from vcf_backup_retention import PRESETS  # type: ignore
+    if max_depth is None:
+        max_depth = MAX_DEPTH_PER_PRESET.get(preset_key, 4)
     preset = PRESETS.get(preset_key)
     if preset is None:
         return False
@@ -288,12 +335,12 @@ def _detect_instances_with_skipped(top: Path):
     skipped = []
     try:
         for entry in sorted(top.iterdir()):
-            if not entry.is_dir() or entry.name.startswith("."):
+            if not entry.is_dir() or entry.name.startswith((".", "_")):
                 continue
             # Quick check: does ANY preset find anything here?
             found = False
             for preset_key in COMPONENT_HINTS.keys():
-                if _scan_for_preset(entry, preset_key, max_depth=4):
+                if _scan_for_preset(entry, preset_key):
                     detected.append(entry)
                     found = True
                     break
@@ -305,19 +352,47 @@ def _detect_instances_with_skipped(top: Path):
 
 
 def _detect_components(instance_dir: Path):
-    """Return list of (preset_key, resolved_path) tuples for components
-    found inside an instance directory."""
+    """Return list of (preset_key, path) tuples for components found inside
+    an instance directory.
+
+    Every conventional folder that holds backups is returned, so after an
+    upgrade both the legacy folder (e.g. cluster-node-backups/) and the new
+    one (e.g. nsx-bkp/) get their own target. If no conventional folder
+    exists for a component, the instance folder itself is scanned - but only
+    when it does not contain conventional folders of OTHER components, to
+    avoid overlapping targets."""
     found = []
-    for preset_key in ["sddc_manager", "nsx", "nsx_inventory", "vcenter", "vcf9_fleet"]:
-        path = _resolve_component_path(instance_dir, preset_key)
-        if _scan_for_preset(path, preset_key, max_depth=4):
-            found.append((preset_key, path))
+    for preset_key in DETECT_ORDER:
+        hits = []
+        for h in COMPONENT_HINTS.get(preset_key, []):
+            candidate = instance_dir / h
+            if candidate.is_dir() and _scan_for_preset(candidate, preset_key):
+                hits.append(candidate)
+        if not hits and not _has_any_hint_folder(instance_dir):
+            if _scan_for_preset(instance_dir, preset_key):
+                hits.append(instance_dir)
+        found.extend((preset_key, h) for h in hits)
     return found
 
 
+def _has_any_hint_folder(instance_dir: Path) -> bool:
+    for hints in COMPONENT_HINTS.values():
+        for h in hints:
+            if (instance_dir / h).is_dir():
+                return True
+    return False
+
+
 def _guess_vcf_version(component_keys) -> str:
-    """Return 'vcf52' or 'vcf9' based on detected components."""
-    if "vcf9_fleet" in component_keys:
+    """Return 'vcf52' or 'vcf9' based on detected components.
+
+    Signals of VCF 9.x:
+      - vcf9_fleet component present (fleet/ subtree)
+      - avi_backup present (VCF 9 only)
+    Everything else defaults to vcf52.
+    """
+    keys = set(component_keys)
+    if "vcf9_fleet" in keys or "avi_backup" in keys:
         return "vcf9"
     return "vcf52"
 
@@ -1020,6 +1095,14 @@ class Wizard:
             print(c_error(f"  '{top}' does not exist or is not a directory."))
             return
 
+        # Let the retention script report any data under this folder that no
+        # target covers (e.g. a component that started writing elsewhere).
+        roots = self.config.setdefault("watch_roots", [])
+        if str(top_path) not in roots:
+            roots.append(str(top_path))
+        self.config.setdefault("stale_warn_days", 3)
+        self.config.setdefault("disk_warn_percent", 85)
+
         # Build a set of (path, preset) tuples that are ALREADY in the config
         # so we can skip them in autodetect rather than duplicating.
         existing = {
@@ -1133,7 +1216,7 @@ class Wizard:
         for preset_key, detected_path in components:
             display_name = next(
                 (n for k, n in COMPONENTS[detected_version] if k == preset_key),
-                preset_key,
+                EXTRA_DISPLAY_NAMES.get(preset_key, preset_key),
             )
 
             print()
@@ -1143,8 +1226,15 @@ class Wizard:
             if not prompt_yes_no(f"  Include this component?", default=True):
                 continue
 
+            legacy = detected_path.name in LEGACY_FOLDERS
+            if legacy:
+                print(c_warn(f"  Note: '{detected_path.name}' is the pre-NSX-4.2.4 folder. New NSX "
+                             f"backups go to '{LEGACY_FOLDERS[detected_path.name]}'. The target is "
+                             f"still added so the old backups age out (newest kept by keep_minimum)."))
             path = prompt_text(f"  Path", default=str(detected_path))
-            defaults = DEFAULT_RETENTION[preset_key]
+            defaults = dict(DEFAULT_RETENTION[preset_key])
+            if legacy:
+                defaults["keep_minimum"] = 7
             keep_days = prompt_int(
                 f"  Keep backups for how many days?",
                 default=defaults["keep_days"], min_val=1,
@@ -1154,8 +1244,11 @@ class Wizard:
                 default=defaults["keep_minimum"], min_val=1,
             )
 
+            folder = Path(path).name
+            suffix = f" [{folder}]" if Path(path) != entry["instance_dir"] else ""
+            prefix = "LEGACY " if legacy else ""
             target = {
-                "name":    f"[{instance_label}] {version_label} - {display_name}",
+                "name":    f"[{instance_label}] {version_label} - {prefix}{display_name}{suffix}",
                 "enabled": True,
                 "path":    path,
                 "preset":  preset_key,
@@ -1164,6 +1257,8 @@ class Wizard:
                     "keep_minimum": keep_min,
                 },
             }
+            if legacy:
+                target["stale_warn_days"] = 0   # no new backups expected here
             self.config["backup_targets"].append(target)
             print(c_success(f"    + Added '{target['name']}'"))
 
@@ -1185,10 +1280,9 @@ class Wizard:
             if "backup_targets" not in loaded:
                 print(c_error("File does not look like a valid retention config (no 'backup_targets')."))
                 return
-            self.config = {
-                "log": loaded.get("log", {}),
-                "backup_targets": loaded.get("backup_targets", []),
-            }
+            loaded.setdefault("log", {})
+            loaded.setdefault("backup_targets", [])
+            self.config = loaded   # keep every top-level key (watch_roots, ...)
             self.output_path = existing_path  # save back to same file by default
             print(c_success(
                 f"Loaded {len(self.config['backup_targets'])} existing target(s) from {existing_path}"

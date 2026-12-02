@@ -8,11 +8,13 @@ Supports the following VCF backup formats out of the box:
 
 | Component | VCF version | Type | Pattern |
 |---|---|---|---|
-| SDDC Manager | 5.x and 9.x | file | `vcf-backup-<host>-<domain>-<YYYY-MM-DD-HH-MM-SS>.tar.gz` (and matching `.sha256`) |
-| NSX-T / NSX | 5.x and 9.x | directory | `<root>/<node-uuid>/backup-<YYYY-MM-DDTHH_MM_SS>UTC/` |
-| NSX inventory summaries | 5.x and 9.x | file | `<root>/<node-uuid>/inventory-<YYYY-MM-DDTHH_MM_SS>UTC.json` |
-| vCenter Server (VAMI) | 5.x and 9.x | directory | `<root>/sn_<fqdn>/M_<version>_<YYYYMMDD>-<HHMMSS>_/` |
-| Fleet Manager / Identity Broker / Automation | 9.x | directory | `vcf/backups/<cluster>/<version>/<component>/<timestamp>/...tgz` |
+| SDDC Manager | 5.x and 9.x | file | `sddc-manager-backup/vcf-backup-<host>-<domain>-<YYYY-MM-DD-HH-MM-SS>.tar.gz` (and matching `.sha256`) |
+| NSX-T / NSX | 5.x and 9.x | directory | NSX up to 4.2.3: `cluster-node-backups/<ver>-IPv4-<uuid>-<ip>/backup-<YYYY-MM-DDTHH_MM_SS>UTC/`<br>NSX 4.2.4+ / VCF 9: `nsx-bkp/<ver>-IPv4-<uuid>-<ip>/backup-<YYYY-MM-DDTHH_MM_SS>UTC/` |
+| NSX inventory summaries | 5.x and 9.x | file | NSX up to 4.2.3: `inventory-summary/<node>/inventory-<ts>UTC.json`<br>NSX 4.2.4+ / VCF 9: `nsx-inv/<node>/inv-<ts>UTC.json` |
+| vCenter Server (VAMI) | 5.x and 9.x | directory | `vCenter/sn_<fqdn>/{M,S}_<version>_<YYYYMMDD>-<HHMMSS>_[<suffix>]/` |
+| AVI Load Balancer | 9.x | file | `avi_backup/<host>-<uuid>/backup_<scheduler>_<YYYYMMDD>_<HHMMSS>.json` |
+| NSX License Hub (SSP licensing) | 5.x and 9.x | directory | `licence-hub/ssp/licensing/<host>/<version>/<YYYY-M-D>/<uuid>/ssp_backup.tar.gz.enc` |
+| Fleet Management (etcd, ops-logs, salt, salt-raas, vcd-migrator, vcf-sddc-lcm, vcfa, vsp) | 9.x | directory | `fleet/<host>/vcf/backups/<uuid>/<version>/<component>/<uuid>/<version>/<YYYY-MM-DDTHH-MM-SSZ>/` |
 
 ---
 
@@ -153,33 +155,30 @@ You provide one top-level path (e.g. `/home/backup`). The wizard:
 4. Asks you to confirm each instance and each component, with sensible
    default retention values.
 
-#### Example: real /home/backup with 4 instances
+#### Example: real /home/backup after an NSX upgrade
 
 ```
 Scanning /home/backup ...
-  Skipped 2 subdir(s) with no recognised backups:
-    - x-vcf  (empty or no recognised content - maybe newly set up?)
-    - x-vcf-t  (empty or no recognised content - maybe newly set up?)
-
-  Found 4 candidate instance(s):
-    b-vcf   VCF 5.2.x  (sddc_manager, nsx, nsx_inventory, vcenter)
-    c-vcf   VCF 5.2.x  (sddc_manager, nsx, nsx_inventory, vcenter)
-    m-vcf   VCF 5.2.x  (sddc_manager, nsx, nsx_inventory, vcenter)
-    u-vcf   VCF 5.2.x  (sddc_manager, nsx, vcenter)
+  Found 7 candidate instance(s):
+    b-vcf        VCF 5.2.x  (sddc_manager, nsx, nsx, nsx_inventory, nsx_inventory, vcenter)
+    c-vcf        VCF 5.2.x  (sddc_manager, nsx, nsx, nsx_inventory, nsx_inventory, vcenter)
+    licence-hub  VCF 5.2.x  (nsx_license_hub)
+    m-vcf        ...
 ```
 
-Note that `u-vcf` was correctly detected as having no `inventory-summary`
-yet - the wizard skips that component for it.
-
-Resulting target names get an instance prefix so you can tell them apart
-in logs:
+`nsx` appears twice because both `nsx-bkp/` (current) and
+`cluster-node-backups/` (before the NSX upgrade) hold backups. Target
+names carry the instance and the folder:
 
 ```
-[b-vcf] VCF 5.2.x - SDDC Manager (.tar.gz files)
-[b-vcf] VCF 5.2.x - NSX-T (timestamped folders)
-[c-vcf] VCF 5.2.x - SDDC Manager (.tar.gz files)
-...
+[b-vcf] VCF 5.2.x - NSX backups (backup-*UTC folders) [nsx-bkp]
+[b-vcf] VCF 5.2.x - LEGACY NSX backups (backup-*UTC folders) [cluster-node-backups]
+[b-vcf] VCF 5.2.x - NSX inventory (inventory-*/inv-*.json) [nsx-inv]
+[licence-hub] VCF 5.2.x - NSX License Hub (SSP licensing)
 ```
+
+Re-running autodetect with the saved config loaded reports
+`[6 already in config]` per instance and adds only new folders.
 
 #### How detection works
 
@@ -187,15 +186,27 @@ in logs:
   one item (file or folder, possibly several levels deep) matching one
   of the built-in presets. Empty subdirectories or unrelated content
   are reported but skipped.
-- **A component** is detected by checking conventional subfolder names
-  first (`sddc-manager-backup`, `cluster-node-backups`, `inventory-summary`,
-  `vCenter`, `fleet`); if a hint matches, that subfolder becomes the
-  target's `path`. Otherwise, the whole instance directory is used (the
-  retention script searches recursively at runtime).
-- **VCF version** is guessed: if `vcf9_fleet` is present, the instance
-  is VCF 9.x; otherwise VCF 5.2.x. If your autodetect mode does not
-  match the detected version, the wizard prints a warning before asking
-  you to include or skip the instance.
+- **A component** is detected in **every** conventional subfolder that
+  holds matching backups - so after an NSX upgrade both `nsx-bkp/` and
+  the old `cluster-node-backups/` get a target (the old one is named
+  `LEGACY ...`, keeps 7 backups, and has stale warnings off). If no
+  conventional folder exists, the instance folder itself is scanned.
+  Hints per component:
+  - `sddc_manager`    → `sddc-manager-backup`, `sddc-manager`
+  - `nsx`             → `nsx-bkp` (NSX 4.2.4+), `cluster-node-backups` (older), `nsx`, `nsx-t`
+  - `nsx_inventory`   → `nsx-inv` (NSX 4.2.4+), `inventory-summary` (older)
+  - `vcenter`         → `vCenter`, `vcenter`, `vc`
+  - `avi_backup`      → `avi_backup`, `avi-backup`, `avi`
+  - `nsx_license_hub` → the instance folder itself (e.g. `licence-hub/`)
+  - `vcf9_fleet`      → `fleet`, `fleet-backups`
+- Folders whose name starts with `.` or `_` (e.g. `_logs`) are ignored.
+- The scanned top folder is added to `watch_roots`, so every run warns
+  about data that no target covers.
+- **VCF version** is guessed from the components found: presence of
+  `vcf9_fleet` or `avi_backup` marks the instance as VCF 9.x, otherwise
+  VCF 5.2.x. If your autodetect mode does not match the detected
+  version, the wizard prints a warning before asking you to include or
+  skip the instance.
 
 ### Mode 1: Simple
 
@@ -283,21 +294,45 @@ The retention script reads a JSON config that looks like this:
     "max_size_mb": 10,
     "backup_count": 5
   },
+  "watch_roots": ["/home/backup"],
+  "stale_warn_days": 3,
+  "disk_warn_percent": 85,
   "backup_targets": [
     {
-      "name": "VCF 5.2.x - SDDC Manager",
+      "name": "[b-vcf] SDDC Manager",
       "enabled": true,
       "path": "/home/backup/b-vcf/sddc-manager-backup",
       "preset": "sddc_manager",
       "min_age_minutes": 60,
       "retention": {
         "keep_days": 30,
-        "keep_minimum": 10
+        "keep_minimum": 7
+      }
+    },
+    {
+      "name": "[b-vcf] NSX backups (nsx-bkp)",
+      "enabled": true,
+      "path": "/home/backup/b-vcf/nsx-bkp",
+      "preset": "nsx",
+      "retention": {
+        "keep_days": 14,
+        "keep_minimum": 24
       }
     }
   ]
 }
 ```
+
+### Top-level keys
+
+| Key | Default | Description |
+|---|---|---|
+| `log.file` | `/var/log/vcf-backup-retention.log` | Log file (rotated). Keep it **off** the backup volume - when that volume is full, logging there fails too. |
+| `log.level`, `log.max_size_mb`, `log.backup_count` | `INFO`, 10, 5 | Logging settings |
+| `watch_roots` | none | Folders checked for data that **no target covers** (see [Checks](#checks-run-after-every-run)). Set it to your backup root, e.g. `["/home/backup"]`. |
+| `watch_ignore` | none | Paths under `watch_roots` that the unmanaged-data check should ignore |
+| `stale_warn_days` | `7` | Warn when the newest backup of a target is older than this many days (`0` = off). Overridable per target. |
+| `disk_warn_percent` | `90` | Warn when a filesystem holding a target is filled above this percentage |
 
 ### Per-target keys
 
@@ -306,40 +341,98 @@ The retention script reads a JSON config that looks like this:
 | `name` | no | path | Display name shown in the log |
 | `enabled` | no | `true` | Set to `false` to skip this target without removing it from the config |
 | `path` | yes | - | Root directory to scan |
-| `preset` | no | - | One of `sddc_manager`, `nsx`, `nsx_inventory`, `vcenter`, `vcf9_fleet`, `generic_timestamp_dir` |
+| `preset` | no | - | One of `sddc_manager`, `nsx`, `nsx_inventory`, `vcenter`, `avi_backup`, `nsx_license_hub`, `vcf9_fleet`, `generic_timestamp_dir` |
 | `type` | no | from preset / `directory` | `file` or `directory` (overrides preset) |
 | `pattern` | no | from preset | Custom regex applied to file/dir name (overrides preset) |
 | `timestamp_formats` | no | from preset | List of `strptime` formats to parse age from name |
+| `timestamp_tz` | no | from preset / `local` | `utc` if the name carries a UTC time (NSX, Fleet) |
+| `complete` | no | from preset | Completeness rule, see [Consistency](#consistency-guarantees) |
+| `group_by` | no | none | Advanced: regex that merges several folders into one retention pool. Not used by any preset. |
 | `recursive` | no | `true` | Walk into subdirectories |
-| `min_age_minutes` | no | `60` | Never touch backups younger than this (protects in-flight uploads) |
+| `min_age_minutes` | no | `60` | Never touch a backup whose name time **or** newest file modification is younger than this (in-flight protection) |
+| `stale_warn_days` | no | top-level value | Per-target override; set `0` on legacy folders that no longer receive backups |
 | `retention.keep_days` | one of two | - | Keep backups newer than X days |
-| `retention.keep_count` | one of two | - | Keep the newest N backups (per group) |
-| `retention.keep_minimum` | no | `1` | Always keep at least N most recent backups, even if older than `keep_days` |
+| `retention.keep_count` | one of two | - | Keep the newest N **complete** backups (per pool) |
+| `retention.keep_minimum` | no | `1` | Always keep the newest N **complete** backups of every pool, regardless of age |
 
 You must set at least one of `keep_days` or `keep_count`. They can be
-combined - both rules are evaluated and a backup is kept if either rule
-says so.
+combined - a backup is kept if any rule says so.
+
+`keep_minimum` and `keep_count` count **backups, not files**: an SDDC
+Manager `.tar.gz` and its `.sha256` are one backup.
 
 ### Retention logic
 
-For every group of backups (one group = one parent folder), evaluated
+For every retention pool (one pool = one parent folder: one NSX node
+folder, one vCenter host, one Fleet component version, ...), evaluated
 newest first:
 
-1. The newest `keep_minimum` backups are always kept (safety floor).
-2. Backups younger than `min_age_minutes` are always kept (protects
-   in-flight uploads).
-3. If `keep_count` is set, the newest `keep_count` backups are kept.
-4. If `keep_days` is set, any backup with age ≤ `keep_days` is kept.
-5. Anything else is deleted.
+1. The newest `keep_minimum` **complete** backups are always kept.
+2. Backups younger than `min_age_minutes` are always kept - judged both
+   by the time in the name and by the newest file modification inside
+   (protects uploads in progress).
+3. If `keep_count` is set, the newest `keep_count` complete backups are kept.
+4. If `keep_days` is set, any backup with age <= `keep_days` is kept.
+5. Anything else is deleted - always as a whole backup.
 
-### Per-group retention
+If a pool has **fewer complete backups than `keep_minimum`** while some
+are incomplete, nothing in that pool is deleted and a warning is logged.
 
-The script groups discovered backups by their parent directory and
-applies retention to each group separately. For NSX, this means each
-manager node UUID keeps its own retention window. For VCF 9 Fleet,
-each component (Fleet Manager / Identity Broker / Automation) gets
-its own retention. You don't need to configure this per node - it's
-automatic.
+### Consistency guarantees
+
+Restoring needs a complete backup, so the engine never leaves a
+half-deleted or misleading set behind:
+
+- **A backup is deleted as one unit.** A backup folder is removed with
+  all its files (NSX `db.tar` + `fs.tar`, vCenter's 18-22 files, Fleet
+  `base.tgz` + incrementals + `manifest.json`). File-based backups that
+  share a timestamp in the same folder (SDDC `.tar.gz` + `.sha256`) form
+  one set and are deleted together - no orphaned checksum files.
+- **Pools never borrow from each other.** Every NSX node folder, every
+  vCenter host, every Fleet component keeps its own newest
+  `keep_minimum` backups. NSX writes each backup run (cluster + node data)
+  into one node folder, and the backup role can move to another node or
+  to a new folder after an upgrade (the folder name contains the NSX
+  version). The old folder then keeps its newest `keep_minimum` backups
+  instead of being wiped.
+- **Incomplete backups never count toward the safety floor.** Each
+  preset knows what a complete backup contains:
+
+  | Preset | Complete when it contains |
+  |---|---|
+  | `nsx` | `db.tar` + `fs.tar` (NSX 4.2.4+) or `cluster_backup-*.tar` + `node_backup-*.tar` (older) |
+  | `nsx_inventory`, `avi_backup` | the non-empty JSON file |
+  | `sddc_manager` | `.tar.gz` + `.sha256` with the same timestamp |
+  | `vcenter` | `backup-metadata.json` + `database_full_backup.tar.gz[.enc]` |
+  | `nsx_license_hub` | `ssp_backup.tar.gz[.enc]` |
+  | `vcf9_fleet` | `manifest.json` + `*.base.tgz`, or `etcd-snapshot-*.enc`, or `*.backup.tgz` (VCF 9.0) |
+
+  On a real server, 16 NSX folders held only `db.tar` (failed or
+  interrupted runs). They are logged as `INCOMPLETE` and age out normally,
+  but the newest `keep_minimum` complete backups are kept in addition.
+- **Zero-byte files don't count** as part of a complete backup.
+
+### Checks run after every run
+
+```
+########## Checks ##########
+  Unmanaged data under /home/backup: 1001.17 GB NOT covered by any target (never cleaned up):
+       330.72 GB    14111 file(s)  /home/backup/x-vcf-t/nsx-bkp
+       211.79 GB     9037 file(s)  /home/backup/x-vcf/nsx-bkp
+       ...
+  Filesystem of /home/backup: total 2.00 TB, used 2.00 TB (100%), free 148.00 KB  <-- above 85%
+```
+
+- **Unmanaged data** (needs `watch_roots`): any folder under the
+  backup root that no enabled target covers. This catches components
+  that start writing to a new folder - e.g. NSX 4.2.4 moved from
+  `cluster-node-backups/` to `nsx-bkp/`, and that folder silently filled
+  a 2 TB disk because no target pointed at it. Log files (`*.log`,
+  `*.log.N`) are ignored.
+- **Stale target**: the newest backup of a target is older than
+  `stale_warn_days`. Either backups failed (e.g. disk full) or the
+  component writes elsewhere now.
+- **Filesystem usage** of every volume holding a target.
 
 ### `enabled: false`
 
@@ -402,8 +495,11 @@ separately (like vCenter's `M_..._20260429-104119_` - groups 1+2 =
 - **For:** SDDC Manager file-based backups (VCF 5.x and 9.x).
 
 Files: `vcf-backup-<host>-<domain>-<YYYY-MM-DD-HH-MM-SS>.tar.gz` plus
-matching `.sha256` sidecar. Both extensions are managed together, so a
-backup is never left as an orphan checksum.
+matching `.sha256` sidecar. The two files with the same timestamp form
+**one backup**: they are counted once toward `keep_minimum` and deleted
+together, so no orphaned checksum or archive is left behind. A
+`.tar.gz` without its `.sha256` (or the other way round) is logged as
+`INCOMPLETE`.
 
 ```regex
 ^vcf-backup-.+-(\d{4}-\d{2}-\d{2}-\d{2}-\d{2}-\d{2})\.(?:tar\.gz|sha256)$
@@ -426,6 +522,27 @@ Folders: `backup-<YYYY-MM-DDTHH_MM_SS>UTC/` under each node UUID
 directory. The preset also accepts the older `<YYYY-MM-DD-HH-MM-SS>`
 format used by VCF 4.x and earlier.
 
+**The parent folder changed with NSX 4.2.4** (also in VCF 5.2 environments
+after an NSX upgrade):
+
+- **NSX up to 4.2.3**: `cluster-node-backups/<ver>-IPv4-<uuid>-<ip>/backup-*UTC/`
+  holding `cluster_backup-*.tar` + `node_backup-*.tar`
+- **NSX 4.2.4+ / VCF 9**: `nsx-bkp/<ver>-IPv4-<uuid>-<ip>/backup-*UTC/`
+  holding `db.tar` + `fs.tar`, plus inventory in `nsx-inv/`
+
+> **After an NSX upgrade, add targets for `nsx-bkp/` and `nsx-inv/`.**
+> On a real server the config still pointed at `cluster-node-backups/`.
+> NSX's hourly backups (about 48 MB each) went to `nsx-bkp/` with no
+> retention and filled a 2 TB volume in about four months. Keep the old
+> folders as `LEGACY` targets (with `"stale_warn_days": 0`) so their
+> last backups are retained, and set `watch_roots` so the script warns
+> about any uncovered folder in future.
+
+The node folder name contains the NSX version, so it changes with every
+upgrade. Each folder is its own retention pool on purpose. The newest
+`keep_minimum` complete backups of the previous version stay available
+(restore needs a matching NSX version).
+
 ```regex
 ^(?:
    backup-(\d{4}-\d{2}-\d{2}T\d{2}_\d{2}_\d{2})UTC
@@ -445,10 +562,17 @@ format used by VCF 4.x and earlier.
     └── backup-2026-04-28T10_52_44UTC/
 ```
 
-Retention is applied **per node UUID independently** - 3 NSX managers
-in a cluster always have at least `keep_minimum × 3` backups around.
+Each backup run (cluster + node data) lands in **one** node folder -
+the node that currently holds the backup role. When the role moves
+(e.g. after a node is replaced), new backups continue in another node
+folder. Retention is applied **per node folder independently**, so no
+backup stream ever loses its newest `keep_minimum` complete backups.
 Each `backup-...UTC/` folder is deleted as one unit (with all its
-contents).
+contents); folders missing `db.tar` or `fs.tar` are logged as
+`INCOMPLETE` and never count toward `keep_minimum`.
+
+NSX backs up **hourly** by default. `keep_minimum: 24` keeps the last
+day of complete backups even if new backups stop arriving.
 
 NSX itself does **not** enforce retention on the SFTP side - this
 preset is the most important one to have running.
@@ -459,18 +583,27 @@ preset is the most important one to have running.
 - **For:** NSX inventory JSON summaries emitted alongside backups
   (VCF 5.x and 9.x).
 
-Files: `inventory-<YYYY-MM-DDTHH_MM_SS>UTC.json` under each node UUID.
+The folder and file name differ between versions:
+
+- **VCF 5.x**: `inventory-summary/<node-uuid>/inventory-<YYYY-MM-DDTHH_MM_SS>UTC.json`
+- **VCF 9.x**: `nsx-inv/<node-uuid>/inv-<YYYY-MM-DDTHH_MM_SS>UTC.json`
+
+The pattern matches both `inventory-` and `inv-` prefixes.
 
 ```regex
-^inventory-(\d{4}-\d{2}-\d{2}T\d{2}_\d{2}_\d{2})UTC\.json$
+^(?:inventory|inv)-(\d{4}-\d{2}-\d{2}T\d{2}_\d{2}_\d{2})UTC\.json$
 ```
 
 ```
+# VCF 5.x
 /home/backup/b-vcf/inventory-summary/
-└── 4.2.3.3.0...-78141442-...-10.13.48.22/
-    ├── inventory-2026-04-27T10_57_04UTC.json
-    ├── inventory-2026-04-28T10_57_04UTC.json
+└── 4.2.3.3.0...-78141442-.../
     └── inventory-2026-04-29T10_57_04UTC.json
+
+# VCF 9.x
+/home/backup/nc-sddc/nsx-inv/
+└── 9.1.0.0100.25470757-IPv4-22293b42-.../
+    └── inv-2026-06-24T14_08_05UTC.json
 ```
 
 Use the same `keep_days` / `keep_minimum` as your `nsx` target so the
@@ -518,15 +651,103 @@ vCenter has its own retention setting in VAMI for scheduled backups.
 This preset is mostly a safety net - keep `keep_minimum` at least as
 high as the VAMI setting so the two never disagree.
 
+### Preset: `avi_backup`
+
+- **Mode:** `file`
+- **For:** AVI Load Balancer backup exports (VCF 9.x).
+
+AVI Load Balancer writes each scheduled backup as a single JSON file
+under `avi_backup/<host>-<uuid>/`. The scheduler name is embedded in
+the filename.
+
+```regex
+^backup_.+_(\d{8})_(\d{6})\.json$
+```
+
+```
+/home/backup/nc-sddc/avi_backup/
+└── nc-w01-avlb01.dc.mocr-fb455a79-e4cc-4cb3-9a8e-1b56fbce9eae/
+    ├── backup_Default-Scheduler_20260709_083833.json
+    ├── backup_Default-Scheduler_20260710_083831.json
+    └── backup_Default-Scheduler_20260711_083838.json
+```
+
+One group per `<host>-<uuid>` directory. Files are small JSON exports
+(usually a few KB each) but they accumulate daily so retention is
+useful.
+
+### Preset: `nsx_license_hub`
+
+- **Mode:** `directory`
+- **For:** NSX License Hub / SSP licensing backups.
+
+```
+/home/backup/licence-hub/ssp/licensing/
+└── x-vcf-nsx-lic01.infra.pcr.cz/
+    └── 2.0.0-0.0/
+        ├── 2026-9-24/<uuid>/{ssp_backup.tar.gz.enc, lh_ep_license_mapping_backup_metadata.json}
+        ├── 2026-10-2/<uuid>/...
+        └── 2026-11-23/<uuid>/...
+```
+
+The **date folder** (not zero-padded: `2026-9-24`, `2026-10-2`) is the
+backup unit and is deleted with its UUID subfolder. The date carries no
+time of day, so in-flight protection relies on file modification times.
+
+```regex
+^(\d{4}-\d{1,2}-\d{1,2})$
+```
+
 ### Preset: `vcf9_fleet`
 
 - **Mode:** `directory`
-- **For:** VCF 9 Fleet Management backups (Fleet Manager,
-  VCF Identity Broker, VCF Automation).
+- **For:** VCF 9.x Fleet Management backups.
 
-Layout: `<root>/<cluster>/<version>/<component>/<timestamp>/<file>.tgz`.
-The preset matches the timestamp folder. Retention is per-component
-automatically.
+Covers eight Fleet components as observed on real VCF 9.1 deployments:
+`etcd`, `ops-logs`, `salt`, `salt-raas`, `vcd-migrator`, `vcf-sddc-lcm`,
+`vcfa`, `vsp`. Each writes its own subtree of timestamped folders.
+
+**Layout is deep** (9 levels below the `fleet/` root):
+
+```
+fleet/<host>/vcf/backups/<uuid>/<version>/<component>/<uuid>/<version>/<timestamp>/
+```
+
+The `<timestamp>` folder we manage is named in ISO-8601-with-dashes
+form, e.g. `2026-08-04T21-00-23Z`. Inside are `<ts>.base.tgz` files,
+optional `<ts2>.inc.tgz` incrementals, and `manifest.json`. For `etcd`
+specifically, the folder holds `.db.zst.enc` snapshot files instead of
+tgz archives, but the folder naming is identical.
+
+```regex
+^(?:
+   \d{4}-\d{2}-\d{2}[-T_]\d{2}[-:_]\d{2}[-:_]\d{2}(?:UTC|Z)?
+ | \d{4}-\d{2}-\d{2}-\d{2}-\d{2}-\d{2}
+ | \d{8}[-T_]\d{6}
+)$
+```
+
+```
+/home/backup/nc-sddc/fleet/
+└── nc-sddc01.dc.mocr/
+    └── vcf/backups/<uuid>/9.1.0.0.25370367/
+        ├── etcd/<uuid>/9.1.0.0.25370367/
+        │   ├── 2026-08-04T15-00-00Z/etcd-snapshot-...db.zst.enc
+        │   ├── 2026-08-04T18-00-00Z/
+        │   └── 2026-08-04T21-00-00Z/
+        ├── vcfa/<uuid>/9.1.0.0100.25429499/
+        │   ├── 2026-07-22T21-00-21Z/{2026-07-22T21-00-21Z.base.tgz, manifest.json}
+        │   └── 2026-07-23T21-10-19Z/
+        ├── vsp/<uuid>/9.1.0.0.25370367/
+        │   └── ...
+        └── ops-logs/<uuid>/9.1.0.0100.25435121/
+            └── 2026-07-22T21-35-47Z/{<ts>.base.tgz, <ts>.inc.tgz*, manifest.json}
+```
+
+**Retention is per-component automatically** — `etcd`, `vsp`, `vcfa`,
+etc. each get their own retention pool, because the parent-directory
+grouping puts each component into its own group. You need only one
+`vcf9_fleet` target pointing at `fleet/` to cover all 8 components.
 
 ### Preset: `generic_timestamp_dir`
 
@@ -681,91 +902,74 @@ only `pattern` is overridden.
 
 ## Worked example: real VCF 5.2.x deployment
 
-A production VCF 5.2.x backup server with 4 active instances:
+A production backup server with six VCF 5.2 instances, 2 TB backup volume.
+
+### Symptom
 
 ```
-/home/backup/
-├── b-vcf/                             # active, all 4 components
-│   ├── cluster-node-backups/
-│   ├── inventory-summary/
-│   ├── sddc-manager-backup/
-│   └── vCenter/
-├── c-vcf/                             # same
-├── m-vcf/                             # same
-├── u-vcf/                             # active, no inventory yet
-│   ├── cluster-node-backups/
-│   ├── sddc-manager-backup/
-│   └── vCenter/
-├── x-vcf/                             # newly set up, empty
-└── x-vcf-t/                           # newly set up, empty
-```
-
-Build the config in one shot:
-
-```bash
-python3 vcf_retention_wizard.py
-# 3) Autodetect VCF 5.2.x
-# n (don't load existing)
-# /var/log/vcf-backup-retention.log
-# /home/backup
-```
-
-The wizard reports:
-
-```
-Skipped 2 subdir(s) with no recognised backups:
-  - x-vcf  (empty or no recognised content - maybe newly set up?)
-  - x-vcf-t  (empty or no recognised content - maybe newly set up?)
-
-Found 4 candidate instance(s):
-  b-vcf   VCF 5.2.x  (sddc_manager, nsx, nsx_inventory, vcenter)
-  c-vcf   VCF 5.2.x  (sddc_manager, nsx, nsx_inventory, vcenter)
-  m-vcf   VCF 5.2.x  (sddc_manager, nsx, nsx_inventory, vcenter)
-  u-vcf   VCF 5.2.x  (sddc_manager, nsx, vcenter)
-```
-
-After confirming everything with default values: **15 targets** in the
-config (4+4+4+3). Live `--dry-run` output:
-
-```
-[INFO] === Processing target: [b-vcf] VCF 5.2.x - SDDC Manager (.tar.gz files) ===
-[INFO]   Found 4 file(s) matching pattern
-[DEBUG]   KEEP [1]: vcf-backup-b-w01-mg01-...2026-04-29-11-00-45.tar.gz   (minimum)
-[DEBUG]   KEEP [2]: vcf-backup-b-w01-mg01-...2026-04-29-11-00-45.sha256   (minimum)
+/dev/mapper/vgbackup-lvbackup  2.0T  2.0T  148K 100% /home/backup
 ...
-[INFO] === Processing target: [b-vcf] VCF 5.2.x - NSX-T (timestamped folders) ===
-[INFO]   Found 1 directory(s) matching pattern
-[INFO]   Group '4.2.3.3.0...-78141442-...': 1 backups
-[DEBUG]   KEEP [1]: backup-2026-04-29T10_52_44UTC   (minimum)
-...
-[INFO] ########## Run Summary ##########
-[INFO]   Targets processed : 15
-[INFO]   Backups scanned   : 22
-[INFO]   Kept              : 22
-[INFO]   Deleted           : 0
-[INFO]   Errors            : 0
+  Targets processed : 24
+  Backups scanned   : 297
+  Deleted           : 0
+  Size before clean : 807.15 GB
 ```
 
-When more components arrive (e.g. `u-vcf` gets its first
-`inventory-summary`, or `x-vcf` starts receiving backups), re-run the
-wizard with **load existing** to add only the diff:
+The retention run deleted nothing, and it saw only 807 GB of a full
+2 TB volume.
+
+### Cause
+
+After the NSX upgrade 4.2.3.3 -> 4.2.4.x, NSX stopped writing to
+`cluster-node-backups/` and `inventory-summary/` and started writing to
+`nsx-bkp/` and `nsx-inv/`. The config only covered the old folders:
 
 ```
-Found 5 candidate instance(s):
-  b-vcf   VCF 5.2.x  (...)  [4 already in config]
-  c-vcf   VCF 5.2.x  (...)  [4 already in config]
-  m-vcf   VCF 5.2.x  (...)  [4 already in config]
-  u-vcf   VCF 5.2.x  (sddc_manager, nsx, nsx_inventory, vcenter)  [3 already in config]
-  x-vcf   VCF 5.2.x  (sddc_manager, ...)
-
-  --- Instance: u-vcf ---
-  Component: NSX inventory summaries (inventory-*.json)
-  ...
+/home/backup/b-vcf/
+├── cluster-node-backups/   8 backups,      last 2026-07-30   <- config pointed here
+├── inventory-summary/      7 files,        last 2026-07-30   <- and here
+├── nsx-bkp/             2837 backups,      hourly until today (~133 GB, no retention)
+├── nsx-inv/             2833 files
+├── sddc-manager-backup/
+└── vCenter/
 ```
 
-Only new components get prompts.
+Across six instances, about 22,000 NSX backups (~1 TB) were never
+cleaned up. Once the volume hit 100%, SDDC Manager and vCenter backups
+also began to fail (their newest backups are 8-9 days old).
 
----
+### What the fixed script reports with the old config
+
+```
+STALE TARGET: newest backup under /home/backup/b-vcf/cluster-node-backups is 125 days old ...
+Unmanaged data under /home/backup: 1001.17 GB NOT covered by any target (never cleaned up):
+     330.72 GB    14111 file(s)  /home/backup/x-vcf-t/nsx-bkp
+     211.79 GB     9037 file(s)  /home/backup/x-vcf/nsx-bkp
+     132.90 GB     5671 file(s)  /home/backup/b-vcf/nsx-bkp
+     ...
+```
+
+### Fix
+
+Re-run the wizard in autodetect mode (or use the corrected config). Each
+instance then has targets for `sddc-manager-backup`, `nsx-bkp`, `nsx-inv`,
+`vCenter`, plus `LEGACY` targets for the two old NSX folders and one for
+`licence-hub`. With `keep_days: 14, keep_minimum: 24` for NSX, a dry run
+on a replica of the server gives:
+
+```
+  Targets processed : 37
+  Backups scanned   : 43025
+  Would delete      : 39341
+  Incomplete found  : 16
+  Size before clean : 1.75 TB
+  Space to free     : 921.02 GB
+  Size after clean  : 867.61 GB
+```
+
+All NSX node streams keep their newest 24 complete backups plus 14 days.
+Every vCenter host keeps 7, SDDC pairs stay together, and the
+`Unmanaged data` check reports `none`.
 
 ## Installation - Linux
 
@@ -884,45 +1088,58 @@ tail -f /var/log/vcf-backup-retention.log
 ls -l /var/log/vcf-backup-retention.log*
 ```
 
-Each target's processing ends with a one-line size summary:
+Each retention pool and each target get a summary line:
 
 ```
-[INFO] === Processing target: [b-vcf] VCF 5.2.x - SDDC Manager ===
-[INFO]   Found 60 file(s) matching pattern
-[INFO]   Group '<root>': 60 backups
-[INFO]   Target totals: 60 backup(s), size before: 1.46 GB, freed: 800.02 MB, after clean: 700.01 MB
+[INFO] === Processing target: [b-vcf] NSX backups (nsx-bkp) ===
+[INFO]   Found 2837 directory(s) matching pattern
+[INFO]   Group '4.2.4.1.0.25554968-IPv4-fcd41442-...-10.13.48.21': 2837 backup(s) (2833 complete), 132.88 GB, newest 2026-12-02 03:00, oldest 2026-07-30 15:00
+[INFO]     INCOMPLETE: backup-2026-11-30T07_00_17UTC  (files: db.tar) - does not count toward keep_minimum/keep_count
+[INFO]   Target totals: 2837 backup(s), kept 202, deleted 2635 | size before: 132.88 GB, freed: 123.46 GB, after clean: 9.41 GB
 ```
 
-In dry-run mode the label is `to free` instead of `freed`.
+Use `--verbose` to see the reason for every kept backup
+(`keep_minimum=24 (complete #3)`, `within keep_days=14`, `in-flight
+protection`, ...).
 
-Each run finishes with an aggregated summary block:
+Each run ends with the checks and an aggregated summary:
 
 ```
+########## Checks ##########
+  Unmanaged data under /home/backup: none - every folder is covered by a target
+  Filesystem of /home/backup: total 2.00 TB, used 867.61 GB (42%), free 1.15 TB
 ########## Run Summary ##########
-  Targets processed : 15
+  Targets processed : 37
   Targets skipped   : 0
-  Backups scanned   : 235
-  Kept              : 128
-  Deleted           : 107
+  Backups scanned   : 43025
+  Kept              : 3684
+  Deleted           : 39341
+  Incomplete found  : 16
+  Stale targets     : 7
+  Warnings          : 7
   Errors            : 0
   ----- Capacity -----
-  Size before clean : 142.30 GB
-  Space freed       : 18.42 GB
-  Size after clean  : 123.88 GB
+  Size before clean : 1.75 TB
+  Space freed       : 921.02 GB
+  Size after clean  : 867.61 GB
 ########## End of Run ##########
 ```
 
-The capacity numbers cover all backups discovered by all targets in this
-run, regardless of `enabled` flag (disabled targets are not scanned).
+To get an alert, grep the log for `WARNING` (stale target, unmanaged
+data, disk above threshold, too few complete backups) and `ERROR`. The
+exit code is 1 only on errors.
 
 ---
 
 ## Safety
 
-- **`keep_minimum`** guarantees you never end up with zero backups,
-  even if every backup is older than `keep_days`.
+- **`keep_minimum`** keeps the newest N **complete** backups of every
+  pool, even if every backup is older than `keep_days` - see
+  [Consistency guarantees](#consistency-guarantees).
+- A backup is always deleted as a whole; pools never borrow backups
+  from each other.
 - **`min_age_minutes`** (default 60) protects backups currently being
-  uploaded.
+  uploaded - judged by the name time and the newest file modification.
 - **`--dry-run`** shows actions without performing them.
 - **Path sanity check** - the script refuses to delete any path that:
   - resolves outside the configured `path`
